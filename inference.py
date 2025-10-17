@@ -45,6 +45,10 @@ def _to_config_node(data: Dict[str, Any]) -> _ConfigNode:
     return node
 
 
+def _normalize_token_text(text: str) -> str:
+    return text.strip().lower()
+
+
 def _resolve_checkpoint(path: Path) -> Path:
     if path.is_file():
         return path
@@ -332,6 +336,33 @@ def load_checkpoint(
     return LoadedCheckpoint(model=model, tokenizer=tokenizer, backend="custom")
 
 
+def _apply_top_k_filter(logits: torch.Tensor, top_k: Optional[int]) -> torch.Tensor:
+    if top_k is None or top_k <= 0 or top_k >= logits.size(-1):
+        return logits
+    top_k = min(top_k, logits.size(-1))
+    topk_values, topk_indices = torch.topk(logits, k=top_k, dim=-1)
+    filtered = torch.full_like(logits, float("-inf"))
+    filtered.scatter_(dim=-1, index=topk_indices, src=topk_values)
+    return filtered
+
+
+def _apply_top_p_filter(logits: torch.Tensor, top_p: Optional[float]) -> torch.Tensor:
+    if top_p is None or top_p <= 0.0 or top_p >= 1.0:
+        return logits
+    sorted_logits, sorted_indices = torch.sort(logits, descending=True, dim=-1)
+    sorted_probs = torch.softmax(sorted_logits, dim=-1)
+    cumulative_probs = sorted_probs.cumsum(dim=-1)
+
+    cutoff = cumulative_probs > top_p
+    cutoff[..., 1:] = cutoff[..., :-1].clone()
+    cutoff[..., 0] = False
+    sorted_logits = sorted_logits.masked_fill(cutoff, float("-inf"))
+
+    filtered = torch.full_like(logits, float("-inf"))
+    filtered.scatter_(dim=-1, index=sorted_indices, src=sorted_logits)
+    return filtered
+
+
 def predict_next_word(
     prompt: str,
     model: Any,
@@ -340,29 +371,36 @@ def predict_next_word(
     device: str = "cpu",
     top_k: Optional[int] = None,
     temperature: float = 1.0,
-) -> str:
+    top_p: Optional[float] = None,
+) -> tuple[str, Optional[float]]:
     if backend == "hf":
         inputs = tokenizer(prompt, return_tensors="pt")
         inputs = {key: value.to(device) for key, value in inputs.items()}
         with torch.no_grad():
             outputs = model(**inputs)
             logits = outputs.logits[:, -1, :]
-            if top_k is not None and 1 < top_k < logits.size(-1):
-                logits_top, indices = torch.topk(logits / max(temperature, 1e-6), k=top_k, dim=-1)
-                probs = torch.softmax(logits_top, dim=-1)
+            scaled_logits = logits / max(temperature, 1e-6)
+            filtered_logits = _apply_top_k_filter(scaled_logits, top_k)
+            filtered_logits = _apply_top_p_filter(filtered_logits, top_p)
+            probs = torch.softmax(filtered_logits, dim=-1)
+
+            use_sampling = (top_k is not None and top_k > 0) or (top_p is not None and 0.0 < top_p < 1.0)
+            if use_sampling:
+                probs = torch.nan_to_num(probs, nan=0.0, posinf=0.0, neginf=0.0)
+                probs = probs / probs.sum(dim=-1, keepdim=True).clamp_min(1e-8)
                 next_token = torch.multinomial(probs, num_samples=1)
-                next_token_id = indices.gather(-1, next_token)
+                next_token_id = next_token
             else:
-                scaled_logits = logits / max(temperature, 1e-6)
-                probs = torch.softmax(scaled_logits, dim=-1)
                 next_token_id = torch.argmax(probs, dim=-1, keepdim=True)
+            confidence = probs.gather(-1, next_token_id).squeeze(-1)
         decoded = tokenizer.decode(next_token_id[0].tolist(), skip_special_tokens=True)
-        return decoded.strip() or tokenizer.convert_ids_to_tokens(next_token_id[0].tolist())[-1]
+        text = decoded.strip() or tokenizer.convert_ids_to_tokens(next_token_id[0].tolist())[-1]
+        return text, confidence.item()
 
     token_ids = tokenizer.encode(prompt)
     input_tensor = torch.tensor([token_ids], dtype=torch.long, device=device)
     next_token_id = model.generate_next_token(input_tensor, top_k=top_k, temperature=temperature)
-    return tokenizer.decode([next_token_id])
+    return tokenizer.decode([next_token_id]), None
 
 
 def _parse_args() -> argparse.Namespace:
@@ -389,10 +427,23 @@ def _parse_args() -> argparse.Namespace:
         help="If provided, sample from the top-k most likely tokens instead of greedy decoding",
     )
     parser.add_argument(
+        "--top-p",
+        type=float,
+        default=None,
+        help="Enable nucleus sampling by retaining only the smallest set of tokens whose cumulative probability"
+        " exceeds this value (requires 0 < top-p < 1)",
+    )
+    parser.add_argument(
         "--temperature",
         type=float,
         default=1.0,
         help="Temperature to apply when sampling (values < 1.0 make predictions sharper)",
+    )
+    parser.add_argument(
+        "--target",
+        type=str,
+        default=None,
+        help="Optional ground-truth next word; when provided, prints accuracy (case-insensitive)",
     )
     parser.add_argument("--seed", type=int, default=42, help="Random seed used during sampling")
     return parser.parse_args()
@@ -412,7 +463,7 @@ def main() -> None:
         tokenizer_path=tokenizer_path,
         device=args.device,
     )
-    next_word = predict_next_word(
+    next_word, confidence = predict_next_word(
         prompt=args.prompt,
         model=bundle.model,
         tokenizer=bundle.tokenizer,
@@ -420,8 +471,17 @@ def main() -> None:
         device=args.device,
         top_k=args.top_k,
         temperature=args.temperature,
+        top_p=args.top_p,
     )
-    print(next_word)
+    accuracy = None
+    if args.target is not None:
+        accuracy = 1.0 if _normalize_token_text(next_word) == _normalize_token_text(args.target) else 0.0
+
+    print(f"Prediction: {next_word}")
+    if confidence is not None:
+        print(f"Confidence: {confidence:.3f}")
+    if accuracy is not None:
+        print(f"Accuracy: {accuracy:.3f}")
 
 
 if __name__ == "__main__":

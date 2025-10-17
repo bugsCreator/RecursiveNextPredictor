@@ -22,6 +22,9 @@ pip install -r requirements.txt
 # Hugging Face style folder (auto-detects config/tokenizer)
 python inference.py "Once upon a" --checkpoint checkpoints
 
+# With a ground-truth next word to display accuracy alongside the prediction
+python inference.py "Once upon a" --checkpoint checkpoints --target "time"
+
 # Plain state dict that needs explicit metadata
 python inference.py "Once upon a" --checkpoint checkpoints/mymodel.pt --config checkpoints/model_config.json --tokenizer checkpoints/tokenizer.json
 ```
@@ -34,6 +37,7 @@ Key arguments:
 - `--tokenizer`: optional path to a vocabulary JSON file, required for raw state dict checkpoints that do not include metadata.
 - `--top-k`: if provided, samples the next word from the top-*k* candidates instead of greedy decoding.
 - `--temperature`: adjust the sampling sharpness (values < 1.0 make predictions more deterministic).
+- `--target`: optional ground-truth next word; when supplied the CLI prints the prediction and a 0/1 accuracy score (case-insensitive).
 - `--device`: set to `cuda` to leverage a GPU if available.
 
 ## Checkpoint format
@@ -69,7 +73,7 @@ The tokenizer file must be a JSON object mapping tokens to integer IDs or a JSON
 Run the test suite after making changes:
 
 ```powershell
-pytest
+python -m pytest
 ```
 
 Happy experimenting!

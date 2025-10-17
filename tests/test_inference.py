@@ -45,7 +45,8 @@ def test_predict_next_word(tmp_path):
     bundle = load_checkpoint(checkpoint_path)
     assert bundle.backend == "custom"
 
-    prediction = predict_next_word("hello", model=bundle.model, tokenizer=bundle.tokenizer, backend=bundle.backend)
+    prediction, confidence = predict_next_word("hello", model=bundle.model, tokenizer=bundle.tokenizer, backend=bundle.backend)
 
     assert prediction == "world"
+    assert confidence is None
     assert bundle.tokenizer.decode([bundle.tokenizer.token_to_id["world"]]) == "world"
